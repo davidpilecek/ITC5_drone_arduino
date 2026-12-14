@@ -56,7 +56,7 @@ constexpr uint32_t IMU_SPI_HZ = 1000000; // Main application's SPI bit clock, no
 //   1 = Wire1 (SCL 16, SDA 17)   (this vehicle)
 //   2 = Wire2 (SCL 24, SDA 25)
 // The pins follow automatically. The CRSF receiver uses Serial5, RX21/TX20.
-constexpr uint8_t SENSOR_I2C_BUS = 1;
+constexpr uint8_t SENSOR_I2C_BUS = 0;
 constexpr uint8_t RANGE_SCL = SENSOR_I2C_BUS == 0 ? 19 : (SENSOR_I2C_BUS == 2 ? 24 : 16);
 constexpr uint8_t RANGE_SDA = SENSOR_I2C_BUS == 0 ? 18 : (SENSOR_I2C_BUS == 2 ? 25 : 17);
 static_assert(SENSOR_I2C_BUS <= 2, "SENSOR_I2C_BUS must be 0, 1 or 2.");
@@ -118,7 +118,8 @@ constexpr uint32_t RANGE_STALE_US = 200000;    // Height mode stops after 0.20 s
 // ============================================================================
 constexpr uint32_t CONTROL_PERIOD_US = 1000; // Target: 1000 control updates per second.
 constexpr uint32_t RANGE_POLL_US = 5000;      // Check for a new range reading 200 times/s.
-constexpr uint32_t RANGE_PERIOD_MS = 50;     // Sensor produces 20 range readings/s.
+constexpr bool RANGE_SHORT_MODE = true;
+constexpr uint32_t RANGE_PERIOD_MS = 33;     // Short: 24 ms -> ~42 readings/s (Long: 40 ms -> 25/s).
 constexpr uint32_t RPM_PERIOD_US = 10000;    // Collect RPM 100 times/s.
 constexpr uint32_t PRINT_PERIOD_MS = 100;    // Print diagnostics 10 times/s.
 
@@ -272,7 +273,7 @@ constexpr float ALT_CONFIRM_TOL_M = 0.10f;
 
 // "Steady": spread of the last 25 accepted readings (1 s) at most 5 cm.
 // Only then is the barometer offset tracked.
-constexpr unsigned ALT_STABLE_SAMPLES = 25;
+constexpr unsigned ALT_STABLE_SAMPLES = 40;   // Long mode (25 Hz): 25
 constexpr float ALT_STABLE_RANGE_M = 0.05f;
 
 // Range weight q: 1 while the range sensor delivers, 0 after a dropout.
@@ -281,7 +282,7 @@ constexpr float ALT_Q_RAMP_S = 0.5f;
 
 // The range sensor counts as active this long after its last accepted reading.
      // 25 readings/s (max in Long mode)
-constexpr uint32_t RANGE_BUDGET_US = 33000;   // must be >= 4 ms shorter than the period
+constexpr uint32_t RANGE_BUDGET_US = 20000;   // Long mode: 33000
    
 constexpr uint32_t ALT_RANGE_HOLD_US = 200000;
 
@@ -292,11 +293,12 @@ constexpr float ALT_OFFSET_TRACK_MAX_M = 1.8f;
 
 // Sigmoid hand-over by height: 50/50 at 2.4 m (VL53L1X Long mode is clean up to
 // at least 2.1 m indoors, see log CF0001). Above it the barometer takes over.
-constexpr float ALT_H0_M = 2.4f;
-constexpr float ALT_K_PER_M = 8.0f;
+constexpr float ALT_H0_M = 1.2f;
+constexpr float ALT_K_PER_M = 25.0f;
 
 // Maximum time the barometer may bridge a range dropout on its own.
-constexpr uint32_t ALT_BRIDGE_MAX_US = 2000000;
+constexpr uint32_t ALT_DEGRADED_AFTER_US = 500000;
+constexpr uint32_t ALT_BRIDGE_MAX_US = 0;
 
 // A mistake here should fail compilation rather than start motors during calibration.
 static_assert(!CALIBRATE_IMU_ON_BOOT || ITC_OUTPUT_MODE == 0,

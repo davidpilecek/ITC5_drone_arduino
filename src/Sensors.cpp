@@ -228,7 +228,7 @@ bool RangeSensor::begin(float maxHeightM, uint32_t timingBudgetUs) {
 
   // Start the next configuration step only if the preceding one succeeded.
   state_.started = device_.init()
-      && device_.setDistanceMode(VL53L1X::Long)
+      && device_.setDistanceMode(config::RANGE_SHORT_MODE ? VL53L1X::Short : VL53L1X::Long)
       && device_.setMeasurementTimingBudget(timingBudgetUs);
 
   if (state_.started) {
@@ -256,6 +256,7 @@ const RangeState& RangeSensor::update(const Attitude& attitude, uint32_t current
 
   ++state_.polls;
   const bool newMeasurementReady = device_.dataReady();
+  state_.dataReady = device_.last_status == 0 ? int8_t(newMeasurementReady) : -1;
   if (device_.last_status != 0) {
     ++state_.pollErrors;
     accepted_ = false;
