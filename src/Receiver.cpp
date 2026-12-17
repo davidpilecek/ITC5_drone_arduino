@@ -23,15 +23,16 @@ void Receiver::onFrame(serialReceiverLayer::rcChannels_t* receivedFrame) {
   }
   Receiver& receiver = *active_;
 
-  const uint8_t channelNumbers[6] = {
+  const uint8_t channelNumbers[9] = {
       config::RC_ROLL, config::RC_PITCH, config::RC_THROTTLE,
-      config::RC_YAW, config::RC_ARM, config::RC_AUX
+      config::RC_YAW, config::RC_ARM, config::RC_AUX, config::RC_MODE,
+      config::RC_MANEUVER, config::RC_IDENT
   };
 
-  uint16_t convertedChannels[6];
+  uint16_t convertedChannels[9];
   bool frameValid = !receivedFrame->failsafe;
 
-  for (unsigned channel = 0; channel < 6; ++channel) {
+  for (unsigned channel = 0; channel < 9; ++channel) {
     const uint16_t rawChannel = receivedFrame->value[channelNumbers[channel]];
     convertedChannels[channel] = receiver.device_.rcToUs(rawChannel);
 
@@ -41,7 +42,7 @@ void Receiver::onFrame(serialReceiverLayer::rcChannels_t* receivedFrame) {
     frameValid = frameValid && rawValueInRange && convertedValueInRange;
   }
 
-  receiver.state_.valid = frameValid;
+    receiver.state_.valid = frameValid;
   if (frameValid) {
     receiver.state_.rollUs = convertedChannels[0];
     receiver.state_.pitchUs = convertedChannels[1];
@@ -49,6 +50,9 @@ void Receiver::onFrame(serialReceiverLayer::rcChannels_t* receivedFrame) {
     receiver.state_.yawUs = convertedChannels[3];
     receiver.state_.armUs = convertedChannels[4];
     receiver.state_.auxUs = convertedChannels[5];
+    receiver.state_.modeUs = convertedChannels[6];
+    receiver.state_.maneuverUs = convertedChannels[7];
+    receiver.state_.identUs = convertedChannels[8];
     receiver.state_.receivedUs = micros();
   }
 }
@@ -67,6 +71,9 @@ RcState Receiver::update() {
     pilotCommands.throttleUs = constrain(pilotCommands.throttleUs, 1000, 2000);
     pilotCommands.yawUs = constrain(pilotCommands.yawUs, 1000, 2000);
     pilotCommands.auxUs = constrain(pilotCommands.auxUs, 1000, 2000);
+    pilotCommands.modeUs = constrain(pilotCommands.modeUs, 1000, 2000);
+    pilotCommands.maneuverUs = constrain(pilotCommands.maneuverUs, 1000, 2000);
+    pilotCommands.identUs = constrain(pilotCommands.identUs, 1000, 2000);
     return pilotCommands;
   }
 

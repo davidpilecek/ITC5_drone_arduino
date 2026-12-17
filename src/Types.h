@@ -60,7 +60,11 @@ struct RcState {
   uint16_t yawUs = 1500;
   uint16_t armUs = 1000;
   uint16_t auxUs = 2000;
+  uint16_t modeUs = 1000;   // CH7: catamaran manual (low) / auto (high)
+  uint16_t maneuverUs = 1000;  // CH8: heading maneuver -30/0/+30 (auto only)
+  uint16_t identUs = 1000;     // CH9: fixed yaw thrust for identification (auto only)
   uint32_t receivedUs = 0;  // When the last accepted receiver frame arrived.
+  
   bool valid = false;
 };
 
@@ -89,7 +93,6 @@ struct RangeState {
   uint32_t resultUs = 0, results = 0, pollErrors = 0, polls = 0;
   bool resultAccepted = false, resultTimedOut = false;
   uint8_t resultBusStatus = 0;
-  int8_t dataReady = -1;  // Last actual poll: -1 unknown or I2C error, 0 waiting, 1 ready.
   float slantM = NAN;      // Distance along the sensor's beam.
   float rawHeightM = NAN;  // Vertical distance after correcting for tilt.
   float heightM = NAN;     // Smoothed vertical distance.
@@ -98,6 +101,7 @@ struct RangeState {
   bool started = false;
   bool valid = false;
   uint32_t sampleUs = 0;      // Is the most recent range result acceptable?
+  uint32_t restarts = 0;      // automatic restarts after the sensor went silent
 };
 // One barometer result. NAN means "no usable number yet".
 struct BarometerState {

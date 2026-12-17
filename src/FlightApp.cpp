@@ -108,6 +108,7 @@ void FlightApp::update() {
       uint32_t(micros() - estimatorStartUs));
 
   // STEP 4 -- Check whether the distance sensor has a new measurement.
+    // STEP 4 -- Check whether the distance sensor has a new measurement.
   const uint32_t rangeReadStartUs = micros();
   const RangeState& heightReading = range_.update(measuredAttitude, rangeReadStartUs);
 

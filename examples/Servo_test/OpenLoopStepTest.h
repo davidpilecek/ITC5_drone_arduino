@@ -141,12 +141,12 @@ void recordStep() {
   row.angle2 = isfinite(angle2) ? int(angle2) : -1;
 }
 
-void reportFeedback(int target1, int target2) {
-  if (millis() - lastReportMs < 250) return;
-  lastReportMs = millis();
-  Serial.printf("Servo commands: %d / %d deg   Filtered output shafts: %.1f / %.1f deg\n", target1, target2,
-                feedbackCal.angleFromCounts(0, feedback1.filtered), feedbackCal.angleFromCounts(1, feedback2.filtered));
-}
+// void reportFeedback(int target1, int target2) {
+//   if (millis() - lastReportMs < 250) return;
+//   lastReportMs = millis();
+//   Serial.printf("Servo commands: %d / %d deg   Filtered output shafts: %.1f / %.1f deg\n", target1, target2,
+//                 feedbackCal.angleFromCounts(0, feedback1.filtered), feedbackCal.angleFromCounts(1, feedback2.filtered));
+// }
 void setup() {
   Serial.begin(9600);
   analogReadResolution(10);

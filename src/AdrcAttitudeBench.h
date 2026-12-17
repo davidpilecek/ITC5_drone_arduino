@@ -1,22 +1,16 @@
 // Teensy 4.1. Radio-commanded roll/pitch angles, heading changes, and collective thrust.
 #pragma once
 #include <ADRC.h>
-#include <VerticalFilter.h>
 #include "BenchHeightAdrc.h"
 #include <BenchYawControl.h>
 #include <Control.h>
 #include <Motors.h>
 #include <Receiver.h>
 #include <Sensors.h>
-#if (defined(ITC_DISARMED_AUX_SERVOS) && ITC_DISARMED_AUX_SERVOS) || ITC_REAR_DRIVE
-#include <Servos.h>
-itc::FeedbackServo servo1(36, A14);
-itc::FeedbackServo servo2(37, A15);
-bool servoPosition2Selected = false;
-#if ITC_REAR_DRIVE
-bool servoTravelPending = true;
-uint32_t servoMoveUs = 0;
-#endif
+#include <VerticalFilter.h>
+#if ITC_DUAL_MODE
+#include "OpenLoopPositions.h"
+#include "RearAllocation.h"
 #endif
 #include <SdFat.h>
 
@@ -32,6 +26,7 @@ uint32_t servoMoveUs = 0;
 #define ITC_BENCH_HEIGHT_PREVIEW 0
 #endif
 static_assert(!(ITC_BENCH_HEIGHT_PREVIEW && ITC_BENCH_HEIGHT_CONTROL), "Select one height mode.");
+
 // Height used by the height controller (and logged as height_measured_m):
 //   0 = filtered range sensor only (previous behaviour; any range dropout > 0.2 s = height fault)
 //   1 = height estimator: stage 1 (range + barometer, AltitudeEstimator.h) and
@@ -65,6 +60,7 @@ const AdrcCoefficients yawTuning = useYawRate
     ? makeBenchYawRateADRC(cfg::YAW_ADRC_RATE_WC, cfg::YAW_ADRC_RATE_KESO, yawB0, dt)
     : makeADRC_D(yawWc, yawKeso, yawB0, dt);
 AdrcController roll, pitch, yaw;
+
 TrackingDifferentiator rollTd(dt, cfg::ANGLE_TD_R0, cfg::ANGLE_TD_H0_S);
 TrackingDifferentiator pitchTd(dt, cfg::ANGLE_TD_R0, cfg::ANGLE_TD_H0_S);
 
@@ -85,12 +81,14 @@ constexpr uint32_t previewRangeBudgetUs = cfg::RANGE_BUDGET_US;
 uint32_t rangeBudgetReadbackUs = 0;
 BenchHeightAdrc height;
 // Full throttle stick = this height. The range sensor in Short mode reaches ~1.3 m;
-// above that the barometer alone carries the estimate (flagged "degraded").
-constexpr float heightCeilingM = 2.0f;
+// above that the barometer alone carries the estimate (flagged "degraded") and the
+// target is limited to HEIGHT_DEGRADED_CLIMB_M above the last range-sensor height.
+constexpr float heightCeilingM = 1.5f;
+float lastRangeHeightM = NAN;   // last height while the range sensor carried the estimate
 // Height controller input when ITC_BENCH_HEIGHT_SOURCE_CF = 1: the complementary filter
 // output is sampled once per controller period (the ADRC was designed for that period).
 constexpr uint32_t heightPeriodUs = uint32_t(BenchHeightAdrc::period * 1e6 + 0.5);
-uint32_t cfHeightStampUs = 0;
+uint32_t heightClockUs = 0;
 float controllerHeightM = NAN;   // what the height controller received (for the log)
 
 bool usableCfHeight(const VerticalEstimate& cf, const Attitude& att) {
@@ -126,6 +124,10 @@ Motors motors;
 SdFs card;
 FsFile logFile;
 
+#if ITC_DUAL_MODE
+extern const AdrcCoefficients waterTuning;
+extern double waterRateTarget;
+#endif
 struct Row {
   uint32_t timeUs;
   float angle[4], requested[3], allocated[3];
@@ -133,7 +135,7 @@ struct Row {
   float accelG[3], gyroDps[3];
   uint32_t erpm[MOTOR_COUNT];
   uint16_t motor[MOTOR_COUNT], applied[MOTOR_COUNT], armUs, throttleUs;
-  bool imuFresh, attitudeValid, rcValid, guardArmed, controlReady;
+  bool imuFresh, attitudeValid, rcValid, guardArmed, controlReady, water;
   uint16_t rollUs, pitchUs, yawUs;
   float relativeHeadingTarget;
   float yawRateDps;
@@ -186,36 +188,18 @@ bool configured, active, finished, haveSample, guardStopLogged;
 ImuSample sample;
 Attitude attitude;
 
-#if ITC_TOF_STARTUP_LOG && ITC_BENCH_SD_LOGGING
-FsFile tofStartupFile;
-uint32_t tofLoggedPolls, tofLastSyncUs;
-bool tofTraceFinished;
-
-bool writeTofStartupRow(uint32_t now, const RangeState& range, const char* event) {
-  return tofStartupFile.printf("%lu,%s,%u,%lu,%d,%lu,%lu,%lu\n",
-      (unsigned long)now, event, unsigned(range.started), (unsigned long)range.polls,
-      int(range.dataReady), (unsigned long)range.resultUs, (unsigned long)range.results,
-      (unsigned long)range.pollErrors) > 0 && !tofStartupFile.getWriteError();
-}
-#endif
-
 bool openLog() {
   char name[16];
   for (unsigned i = 0; i < 1000; ++i) {
     snprintf(name, sizeof(name), logNameFormat, i);
     if (card.exists(name)) continue;
-#if ITC_TOF_STARTUP_LOG && ITC_BENCH_SD_LOGGING
-    char tofName[16];
-    snprintf(tofName, sizeof(tofName), "TOF%03u.CSV", i);
-    if (card.exists(tofName)) continue;
-#endif
     if (!logFile.open(name, O_CREAT | O_EXCL | O_WRITE)) return false;
     logFile.println("us,roll_deg,pitch_deg,yaw_deg,relative_yaw_deg,roll_req_Nm,pitch_req_Nm,yaw_req_Nm,roll_alloc_Nm,pitch_alloc_Nm,yaw_alloc_Nm,FL_cmd,FR_cmd,RL_cmd,RR_cmd,"
                     "FL_applied,FR_applied,RL_applied,RR_applied,FL_erpm,FR_erpm,RL_erpm,RR_erpm,"
                     "accel_x_g,accel_y_g,accel_z_g,gyro_x_dps,gyro_y_dps,gyro_z_dps,"
                     "loop_us,imu_age_us,imu_fresh,attitude_valid,rc_age_us,rc_valid,"
                     "arm_us,throttle_us,guard_armed,control_ready,event,"
-                    "collective_req_weight,collective_alloc_weight,control_engaged,"
+                    "collective_req_weight,collective_alloc_weight,vehicle_mode,control_engaged,"
                     "gyro_clip_x_count,gyro_clip_y_count,gyro_clip_z_count,"
                     "tilt_wc,tilt_keso,yaw_wc,yaw_keso,yaw_b0,ixx_kg_m2,iyy_kg_m2,izz_kg_m2,"
                     "roll_enabled,pitch_enabled,yaw_enabled,gyro_full_scale_dps,control_period_us,"
@@ -225,18 +209,10 @@ bool openLog() {
                     "height_td_rate_mps,height_effort_req_N,height_commit_N,height_wc,height_keso,height_b0,"
                     "height_td_r0,height_td_h0_s,height_period_s,height_preview,height_limited_weight,height_tracking,height_fault,"
                     "range_started,range_polls,range_poll_errors,range_results,range_result_us,range_accepted_us,"
-                    "range_status,range_bus_status,range_timeout,range_result_accepted,range_slant_m,range_raw_height_m,peak_signal_count_rate_MCPS,ambient_count_rate_MCPS,range_budget_readback_us,range_start_period_ms,range_data_ready,"
+                    "range_status,range_bus_status,range_timeout,range_result_accepted,range_slant_m,range_raw_height_m,peak_signal_count_rate_MCPS,ambient_count_rate_MCPS,range_budget_readback_us,range_start_period_ms,"
                     "height_source_cf,h_cf_m,v_cf_mps,bias_cf_mps2,baro_corr_m,w_range,cf_mode,cf_valid,cf_degraded,bridging"
 #endif
                     ",erpm_feedback_enabled,erpm_feedback_used,esc_current_adc,esc_current_A");
-#if ITC_TOF_STARTUP_LOG && ITC_BENCH_SD_LOGGING
-    if (!tofStartupFile.open(tofName, O_CREAT | O_EXCL | O_WRITE)) return false;
-    tofStartupFile.println("us,event,range_started,range_polls,range_data_ready,range_result_us,range_results,range_poll_errors");
-    tofTraceFinished = false;
-    tofLastSyncUs = micros();
-    tofLoggedPolls = rangeSensor.state().polls;
-    if (!writeTofStartupRow(tofLastSyncUs, rangeSensor.state(), "start") || !tofStartupFile.sync()) return false;
-#endif
     return !logFile.getWriteError() && logFile.sync();
   }
   return false;
@@ -272,25 +248,33 @@ bool saveLog() {
     logFile.printf(",%u,%u,%u,%u,%u,%s,%.6f,%.6f", unsigned(r.rcValid), unsigned(r.armUs),
                    unsigned(r.throttleUs), unsigned(r.guardArmed), unsigned(r.controlReady), r.event,
                    r.requestedCollectiveWeight, r.allocatedCollectiveWeight);
-    logFile.printf(",%u", unsigned(r.controlEngaged));
+    logFile.printf(",%s,%u", r.water ? "USV" : "UAV", unsigned(r.controlEngaged));
+    auto tuning = yawTuning;
+#if ITC_DUAL_MODE
+    if (r.water) {
+      tuning = waterTuning;
+      target.rollDeg = target.pitchDeg = 0;
+      target.yawDps = r.relativeHeadingTarget;
+    }
+#endif
     for (uint32_t clips : r.gyroClipCount) logFile.printf(",%lu", (unsigned long)clips);
     logFile.printf(",%.6f,%.6f,%.6f,%.6f,%.6f,%.8f,%.8f,%.8f",
-                   benchTiltWc, cfg::TILT_ADRC_KESO, yawTuning.wc, yawTuning.kESO, yawTuning.b0,
+                   benchTiltWc, cfg::TILT_ADRC_KESO, tuning.wc, tuning.kESO, tuning.b0,
                    cfg::IXX_KG_M2, cfg::IYY_KG_M2, cfg::IZZ_KG_M2);
     logFile.printf(",%u,%u,%u,%u,%lu,%.6f,%s,%u,%u,%u,%u",
-                   unsigned(enableRollControl), unsigned(enablePitchControl), unsigned(enableYawControl),
+                   unsigned(!r.water && enableRollControl), unsigned(!r.water && enablePitchControl), unsigned(enableYawControl),
                    Imu::benchGyroFullScaleDps, (unsigned long)cfg::CONTROL_PERIOD_US,
                    cfg::MASS_KG, "staircase_v1", unsigned(cfg::MOTOR_IDLE_COMMAND),
                    unsigned(cfg::FLIGHT_MAX_COMMAND), unsigned(cfg::THROTTLE_LOW_US), unsigned(throttleHighUs));
     logFile.printf(",%.4f,%.4f,%.4f,%.4f,%s,%.4f,%.4f", target.rollDeg, target.pitchDeg, target.yawDps,
-                   r.relativeHeadingTarget, useYawRate ? "rate" : (enableYawControl ? "heading" : "off"),
-                   r.yawRateDps, useYawRate ? yawRateTarget(target.yawDps) : 0.0);
+                   r.water ? 0.0 : r.relativeHeadingTarget, useYawRate ? "rate" : (enableYawControl ? "heading" : "off"),
+                   r.yawRateDps, r.water ? target.yawDps : useYawRate ? yawRateTarget(target.yawDps) : 0.0);
     const auto& refs = tiltLog[i];
     logFile.printf(",%.4f,%.4f,%.4f,%.4f,%u,%.5g", refs.rollDeg, refs.rollDps,
                    refs.pitchDeg, refs.pitchDps, unsigned(cfg::USE_ANGLE_TD), cfg::ANGLE_TD_DREF_WEIGHT);
 #if ITC_BENCH_HEIGHT_CONTROL || ITC_BENCH_HEIGHT_PREVIEW
     logFile.printf(",%.3f,%.3f,%.3f", heightRequest(r.throttleUs), r.targetMm * 0.001,
-                   r.measuredMm == INT16_MIN ? NAN : r.measuredMm * 0.001);
+                   r.measuredMm < 0 ? NAN : r.measuredMm * 0.001);
     const auto& h = heightSteps[i];
     if (h.sampleUs) {
       logFile.printf(",%lu,%.4f,%.5f,%.6f,%.6f", (unsigned long)h.sampleUs,
@@ -311,7 +295,6 @@ bool saveLog() {
                    unsigned(v.resultTimedOut), unsigned(v.resultAccepted), v.slantM, v.rawHeightM);
     logFile.printf(",%.5f,%.5f,%lu,%lu", d.peakSignalMCPS, d.ambientMCPS,
                    (unsigned long)rangeBudgetReadbackUs, (unsigned long)cfg::RANGE_PERIOD_MS);
-    logFile.printf(",%d", int(v.dataReady));
     const auto& e = estimatorLog[i];
     logFile.printf(",%u", unsigned(ITC_BENCH_HEIGHT_SOURCE_CF));
     if (e.hCfMm == INT16_MIN) logFile.print(','); else logFile.printf(",%.3f", e.hCfMm * 0.001);
@@ -330,11 +313,6 @@ bool saveLog() {
     }
   }
   const bool ok = !logFile.getWriteError() && logFile.sync();
-#if ITC_TOF_STARTUP_LOG && ITC_BENCH_SD_LOGGING
-  const bool tofOk = !tofStartupFile.getWriteError() && tofStartupFile.sync();
-  const bool tofClosed = tofStartupFile.close();
-  if (!tofOk || !tofClosed) return false;
-#endif
   const bool closed = logFile.close();
   return ok && closed;
 }
@@ -381,8 +359,16 @@ void captureRow(uint32_t elapsed, bool imuFresh, const RcState& rc,
   r.rollUs = rc.rollUs;
   r.pitchUs = rc.pitchUs;
   r.yawUs = rc.yawUs;
+  r.water = false;
   r.relativeHeadingTarget = float(headingTarget);
   r.yawRateDps = attitude.filtered.gyroDps[2];
+#if ITC_DUAL_MODE
+  r.water = !positions.uav;
+  if (r.water) {
+    r.yawRateDps *= cfg::CAT_HEADING_SIGN;
+    r.relativeHeadingTarget = controlEngaged ? waterRateTarget : 0;
+  }
+#endif
   r.event = event;
 #if ITC_BENCH_HEIGHT_CONTROL || ITC_BENCH_HEIGHT_PREVIEW
   rangeLog[count - 1] = {rangeSensor.state(), float(height.collectiveWeight),
@@ -402,7 +388,7 @@ void captureRow(uint32_t elapsed, bool imuFresh, const RcState& rc,
         | (cf.degraded ? 8u : 0u) | (fused.bridging ? 16u : 0u));
   }
   r.targetMm = lroundf(height.targetM * 1000);
-  r.measuredMm = packMm(frame.heightReady ? controllerHeightM : NAN);
+  r.measuredMm = frame.heightReady && isfinite(controllerHeightM) ? lroundf(controllerHeightM * 1000) : -1;
 #endif
   r.controlEngaged = controlEngaged;
   r.currentAdc = cfg::ESC_CURRENT_PIN < 0 ? UINT16_MAX : analogRead(cfg::ESC_CURRENT_PIN);
@@ -427,6 +413,10 @@ void publishFlightStatus(const RcState& rc, const ControlFrame& frame,
     flightTelemetry.addValue("rc_ok", rc.valid);
     flightTelemetry.addValue("ctrl_ok", frame.ready);
     flightTelemetry.addValue("engaged", controlEngaged);
+#if ITC_DUAL_MODE
+    flightTelemetry.addValue("uav_cmd", positions.uav);
+    flightTelemetry.addValue("srv_wait", positions.moving);
+#endif
     flightTelemetry.addValue("thr_us", rc.throttleUs);
     flightTelemetry.addValue("roll_deg", attitude.valid ? attitude.rollDeg : NAN);
     flightTelemetry.addValue("pitch_deg", attitude.valid ? attitude.pitchDeg : NAN);
@@ -448,7 +438,7 @@ void publishFlightStatus(const RcState& rc, const ControlFrame& frame,
     flightTelemetry.addValue("hcf_m", cf.valid ? cf.heightM : NAN);
     flightTelemetry.addValue("hcf_vz", cf.velocityMps);
     flightTelemetry.addValue("hcf_deg", cf.degraded);
-    flightTelemetry.addValue("height_m", frame.heightReady ? controllerHeightM : NAN);
+    flightTelemetry.addValue("height_m", frame.heightReady ? rangeSensor.state().heightM : NAN);
     flightTelemetry.addValue("h_req_m", rc.valid ? heightRequest(rc.throttleUs) : NAN);
     flightTelemetry.addValue("h_fault", height.faulted());
     flightTelemetry.addValue("log_rows", count);
@@ -458,6 +448,52 @@ void publishFlightStatus(const RcState& rc, const ControlFrame& frame,
 }
 #endif
 
+#if ITC_DUAL_MODE
+static_assert(!ITC_BENCH_HEIGHT_CONTROL, "Dual mode requires manual collective");
+AdrcController waterYaw;
+const AdrcCoefficients waterTuning = makeBenchYawRateADRC(cfg::CAT_YAW_RATE_WC,
+    cfg::CAT_YAW_RATE_KESO, cfg::CAT_HEADING_B0, 0.010);
+double waterRateTarget = 0, waterMoment = 0;
+uint32_t waterTickUs = 0;
+
+double waterStickRate(const RcState& rc) {
+  const double stick = (double(rc.rollUs) - 1500) / 500;
+  return fabs(stick) > 0.05 ? stick * cfg::CAT_YAW_RATE_DPS : 0;
+}
+
+// Below the surge threshold allow steering only. A single forward-only
+// motor can still produce some forward motion while turning.
+double waterThrottle(const RcState& rc) {
+  const double throttle = (double(rc.throttleUs) - cfg::THROTTLE_LOW_US)
+                        / (throttleHighUs - cfg::THROTTLE_LOW_US);
+  return throttle >= cfg::CAT_AUTO_MIN_THROTTLE ? throttle : 0;
+}
+
+// 100 Hz observer, rear-only thrust allocation at the motor command rate.
+bool updateWater(const RcState& rc, uint32_t now, bool reset, const uint32_t* rpm,
+                 FlightEffort& request, FlightAllocation& result) {
+  constexpr unsigned RL = 2, RR = 3; // FL, FR, RL, RR
+  const double rate = cfg::CAT_HEADING_SIGN * attitude.filtered.gyroDps[2];
+  const bool step = reset || now - waterTickUs >= 10000;
+  if (reset && !waterYaw.reset(rate, 0)) return false;
+  if (step) {
+    waterTickUs = now;
+    waterRateTarget = waterStickRate(rc);
+    if (!waterYaw.calculate(waterRateTarget, rate, waterMoment) || !isfinite(waterMoment))
+      return false;
+  }
+  request.yawNm = waterMoment;
+  const double throttle = waterThrottle(rc);
+  double left, right;
+  rear::allocateRear(throttle * 2 * cfg::CAT_THRUST_MAX_N, waterMoment, left, right);
+  result.commands.value[RL] = rear::commandFromThrust(left);
+  result.commands.value[RR] = rear::commandFromThrust(right);
+  left = rpm ? rear::thrustFromErpm(rpm[RL]) : thrustFromDshot(result.commands.value[RL]);
+  right = rpm ? rear::thrustFromErpm(rpm[RR]) : thrustFromDshot(result.commands.value[RR]);
+  result.allocated.yawNm = cfg::CAT_LEVER_ARM_M * (left - right);
+  return !step || waterYaw.commit(result.allocated.yawNm);
+}
+#endif
 void setup() {
 #if defined(ITC_ATTITUDE_MAVLINK) && ITC_ATTITUDE_MAVLINK
   flightTelemetry.begin();
@@ -465,12 +501,11 @@ void setup() {
   Serial.begin(cfg::USB_BAUD);
   if (cfg::ESC_CURRENT_PIN >= 0) analogReadResolution(12);
   motors.begin();
-#if (defined(ITC_DISARMED_AUX_SERVOS) && ITC_DISARMED_AUX_SERVOS) || ITC_REAR_DRIVE
-  servo1.begin(cfg::SERVO1_POSITION_1_DEG);
-  servo2.begin(cfg::SERVO2_POSITION_1_DEG);
-#if ITC_REAR_DRIVE
-  servoMoveUs = micros();
-#endif
+#if ITC_DUAL_MODE
+  if (!positions.begin() || !waterYaw.configure(waterTuning)) {
+    Serial.println("Servo or USV controller setup failed");
+    return;
+  }
 #endif
   if (ITC_BENCH_HEIGHT_PREVIEW && !(height.begin() && rangeSensor.begin(cfg::MAX_SLANT_M, previewRangeBudgetUs)))
     Serial.println("Height preview unavailable. Manual collective selected.");
@@ -513,31 +548,10 @@ void loop() {
   }
 
   const MotorStatus status = motors.status();
-#if (defined(ITC_DISARMED_AUX_SERVOS) && ITC_DISARMED_AUX_SERVOS) || ITC_REAR_DRIVE
-#if ITC_REAR_DRIVE
-  bool outputsStopped = true;
-  for (auto command : status.applied) outputsStopped &= command == 0;
-  if (rc.valid && rc.throttleUs <= cfg::THROTTLE_LOW_US && outputsStopped) {
-#else
-  if (rc.valid && !status.armed && rc.armUs <= cfg::ARM_LOW_US) {
-#endif
-    const bool selectPosition2 = rc.auxUs >= 1500;
-    if (selectPosition2 != servoPosition2Selected) {
-      servo1.seek(selectPosition2 ? cfg::SERVO1_POSITION_2_DEG : cfg::SERVO1_POSITION_1_DEG);
-      servo2.seek(selectPosition2 ? cfg::SERVO2_POSITION_2_DEG : cfg::SERVO2_POSITION_1_DEG);
-      servoPosition2Selected = selectPosition2;
-#if ITC_REAR_DRIVE
-      servoMoveUs = now;
-      servoTravelPending = true;
-#endif
-    }
-  }
-#endif
-#if ITC_REAR_DRIVE
-  // Raising throttle during travel requires returning to low before engagement.
-  if (servoTravelPending && rc.valid && rc.throttleUs <= cfg::THROTTLE_LOW_US &&
-      (rc.auxUs >= 1500) == servoPosition2Selected && now - servoMoveUs >= servoTravelUs)
-    servoTravelPending = false;
+  bool water = false;
+#if ITC_DUAL_MODE
+  positions.update(rc.auxUs >= 1500, rc.valid && rc.throttleUs <= cfg::THROTTLE_LOW_US);
+  water = !positions.uav;
 #endif
   ControlFrame frame{};
   frame.heartbeatUs = now;
@@ -545,56 +559,41 @@ void loop() {
       && haveSample && attitude.valid && rc.valid
       && now - lastFreshUs < cfg::CONTROL_TIMEOUT_US && elapsed < cfg::CONTROL_TIMEOUT_US;
   bool engage = rc.throttleUs > cfg::THROTTLE_LOW_US;
-  if (ITC_BENCH_HEIGHT_CONTROL || ITC_BENCH_HEIGHT_PREVIEW) {
-    const RangeState& reading = rangeSensor.update(attitude, now);
-#if ITC_TOF_STARTUP_LOG && ITC_BENCH_SD_LOGGING
-    // First armed cycle and later samples use the existing RAM flight logger.
-    if (status.armed) tofTraceFinished = true;
-    if (!tofTraceFinished && reading.polls != tofLoggedPolls) {
-      tofLoggedPolls = reading.polls;
-      bool ok = writeTofStartupRow(now, reading, "poll");
-      if (now - tofLastSyncUs >= 1000000u && rc.armUs <= cfg::ARM_LOW_US) {
-        ok = ok && tofStartupFile.sync();
-        tofLastSyncUs = now;
-      }
-      if (!ok) {
-        motors.publishControl(ControlFrame{});
-        configured = false;
-        Serial.println("ToF startup SD write failed.");
-        return;
-      }
-    }
+#if ITC_DUAL_MODE
+  if (water) engage = waterThrottle(rc) > 0 || waterStickRate(rc) != 0;
+  if (positions.moving) engage = false;
 #endif
+  if (ITC_BENCH_HEIGHT_CONTROL || ITC_BENCH_HEIGHT_PREVIEW) {
+    if (!status.armed) rangeSensor.restartIfSilent(now);  // a restart blocks a few ms: never while armed
+    const RangeState& reading = rangeSensor.update(attitude, now);
     const BarometerState& pressure = barometer.update(micros());
     const uint32_t afterRead = micros();
     const AltitudeEstimate& fused = altitude.update(reading, pressure, afterRead);
     const VerticalEstimate& cf = vertical.update(attitude, fused, elapsed * 1e-6f, afterRead);
     float request = heightRequest(rc.throttleUs);
-    uint32_t heightStampUs;
+    // Sample the selected feedback on the ADRC design clock. Sensor timestamps
+    // are still used by the freshness checks, independently of this scheduler.
+    if (heightClockUs == 0 || afterRead - heightClockUs >= heightPeriodUs)
+      heightClockUs = afterRead;
     if (ITC_BENCH_HEIGHT_SOURCE_CF) {
-      // h_cf is new every cycle; hand it to the controller once per controller period.
-      if (cfHeightStampUs == 0 || afterRead - cfHeightStampUs >= heightPeriodUs) cfHeightStampUs = afterRead;
-      heightStampUs = cfHeightStampUs;
       controllerHeightM = cf.heightM;
       frame.heightReady = usableCfHeight(cf, attitude);
-      // Barometer only for a while: do not climb any further until the range sensor is back.
-      if (cf.degraded && height.tracking()) request = fminf(request, float(height.targetM));
+      // Barometer only for a while: climb at most HEIGHT_DEGRADED_CLIMB_M above the last
+      // height the range sensor carried, until it is back.
+      if (cf.valid && !cf.degraded) lastRangeHeightM = cf.heightM;
+      if (cf.degraded && isfinite(lastRangeHeightM))
+        request = fminf(request, lastRangeHeightM + cfg::HEIGHT_DEGRADED_CLIMB_M);
     } else {
-      heightStampUs = reading.acceptedUs;
+      // Use the latest valid range at the controller sample instant.
       controllerHeightM = reading.heightM;
       frame.heightReady = usableHeight(reading, attitude, afterRead);
     }
-    frame.heightSampleUs = heightStampUs;
-#if ITC_REAR_DRIVE
-    const bool heightFlightMode = servoPosition2Selected && !servoTravelPending;
-#else
-    const bool heightFlightMode = true;
-#endif
-    height.update(heightStampUs, controllerHeightM, request,
-                  frame.heightReady, heightFlightMode && status.armed && frame.ready && rc.armUs >= cfg::ARM_HIGH_US,
+    frame.heightSampleUs = ITC_BENCH_HEIGHT_SOURCE_CF ? heightClockUs : reading.acceptedUs;
+    height.update(heightClockUs, controllerHeightM, request,
+                  frame.heightReady, !water && status.armed && frame.ready && rc.armUs >= cfg::ARM_HIGH_US,
                   rc.valid && rc.armUs <= cfg::ARM_LOW_US, maxCollectiveWeight);
     frame.ready = frame.ready && freshTimestamp(afterRead, lastFreshUs, cfg::CONTROL_TIMEOUT_US);
-    if (ITC_BENCH_HEIGHT_CONTROL && heightFlightMode) {
+    if (ITC_BENCH_HEIGHT_CONTROL) {
       frame.ready = frame.ready && frame.heightReady && !height.faulted();
       engage = height.tracking();
     }
@@ -621,27 +620,15 @@ void loop() {
     }
     heading += remainder(attitude.yawDeg - previousYaw, 360.0);
     previousYaw = attitude.yawDeg;
-#if ITC_REAR_DRIVE
-    engage = engage && !servoTravelPending;
-    if (engage && !servoPosition2Selected) {
-      const float throttle = clampValue(float(rc.throttleUs - cfg::THROTTLE_LOW_US) /
-          (throttleHighUs - cfg::THROTTLE_LOW_US), 0, 1);
-      const float steer = clampValue((float(rc.yawUs) - 1500) / 500, -1, 1);
-      const auto rearCommand = [throttle](float scale) -> uint16_t {
-        if (scale <= 0) return 0;
-        return lroundf(cfg::MOTOR_IDLE_COMMAND + throttle * scale *
-                       (cfg::FLIGHT_MAX_COMMAND - cfg::MOTOR_IDLE_COMMAND));
-      };
-      // Right stick keeps RL at the throttle setting and reduces RR.
-      const auto left = rearCommand(1 + fminf(steer, 0));
-      const auto right = rearCommand(1 - fmaxf(steer, 0));
-      frame.commands.value[unsigned(Motor::RearLeft)] = left;
-      frame.commands.value[unsigned(Motor::RearRight)] = right;
-      // Front commands default to STOP. This scalar is total prop thrust / weight.
-      effort.collectiveWeight = (thrustFromDshot(left) + thrustFromDshot(right)) / cfg::WEIGHT_N;
-      allocation.allocated.collectiveWeight = effort.collectiveWeight;
-      engage = false;  // Flight observers reset when flight mode next engages.
-    }
+#if ITC_DUAL_MODE
+    if (engage && water) {
+      frame.ready = updateWater(rc, now, !controlEngaged,
+          haveRotorFeedback ? electricalRpm : nullptr, effort, allocation);
+      if (frame.ready) {
+        frame.commands = allocation.commands;
+        rpmFeedbackUsed = haveRotorFeedback;
+      } else stopReason = "usv_controller";
+    } else
 #endif
     if (engage) {
       const double yawMeasurement = useYawRate ? attitude.filtered.gyroDps[2] : heading;
@@ -699,7 +686,7 @@ void loop() {
       }
     }
     // The preview observer sees the plant input selected by manual throttle and the allocator.
-    if (!engage && haveRotorFeedback) {
+    if (!water && !engage && haveRotorFeedback) {
       allocation.allocated = estimateRotorEffort(electricalRpm);
       rpmFeedbackUsed = true;
     }

@@ -9,7 +9,8 @@ namespace itc {
 
 Imu::Imu() = default;
 
-bool Imu::begin(bool fastMeasurements, uint32_t measurementSpiHz, bool useBenchGyroRange) {
+bool Imu::begin(bool fastMeasurements, uint32_t measurementSpiHz,
+               bool useBenchGyroRange, bool enableDlpf) {
   started_ = false;
   hasSample_ = false;
   pinMode(config::IMU_CS, OUTPUT);
@@ -24,8 +25,12 @@ bool Imu::begin(bool fastMeasurements, uint32_t measurementSpiHz, bool useBenchG
   initializationStep_ = "SparkFun device startup (includes magnetometer)";
   device_.begin(config::IMU_CS, SPI1, fastMeasurements ? measurementSpiHz : 100000);
   if (device_.status != ICM_20948_Stat_Ok) return false;
+    // SparkFun begin() may leave the AK09916 in power-down (CNTL2 = 0x00),
+  // e.g. when the library is built with ICM_20948_USE_DMP. Start it explicitly.
+  initializationStep_ = "start magnetometer (continuous 100 Hz)";
+  if (device_.startupMagnetometer(false) != ICM_20948_Stat_Ok) return false;
   ICM_20948_fss_t fullScale = {};
-  fullScale.a = gpm2;
+  fullScale.a = config::IMU_ACCEL_FULL_SCALE;
   fullScale.g = useBenchGyroRange ? benchGyroRange : dps250;
   initializationStep_ = "set accelerometer/gyro full-scale ranges";
   if (device_.setFullScale(ICM_20948_Internal_Acc | ICM_20948_Internal_Gyr,
@@ -35,15 +40,30 @@ bool Imu::begin(bool fastMeasurements, uint32_t measurementSpiHz, bool useBenchG
     initializationStep_ = "set continuous measurement mode";
     if (device_.setSampleMode(sensors, ICM_20948_Sample_Mode_Continuous)
         != ICM_20948_Stat_Ok) return false;
-    // Bypass gives nominal gyro 9000 Hz and accel 4500 Hz. There is no
-    // divider setting which makes BOTH produce independent 9000 Hz samples.
-    // SparkFun already defaults to bypass; make the test's intent explicit.
-    initializationStep_ = "bypass accelerometer digital filter";
-    if (device_.enableDLPF(ICM_20948_Internal_Acc, false)
-        != ICM_20948_Stat_Ok) return false;
-    initializationStep_ = "bypass gyroscope digital filter";
-    if (device_.enableDLPF(ICM_20948_Internal_Gyr, false)
-        != ICM_20948_Stat_Ok) return false;
+    if (enableDlpf) {
+      // Internal digital low-pass filters ON, cutoffs from Config.h.
+      ICM_20948_dlpcfg_t lowPass = {};
+      lowPass.a = config::IMU_ACCEL_DLPF;
+      lowPass.g = config::IMU_GYRO_DLPF;
+      initializationStep_ = "set digital low-pass filter cutoffs";
+      if (device_.setDLPFcfg(sensors, lowPass) != ICM_20948_Stat_Ok) return false;
+      initializationStep_ = "enable accelerometer digital filter";
+      if (device_.enableDLPF(ICM_20948_Internal_Acc, true)
+          != ICM_20948_Stat_Ok) return false;
+      initializationStep_ = "enable gyroscope digital filter";
+      if (device_.enableDLPF(ICM_20948_Internal_Gyr, true)
+          != ICM_20948_Stat_Ok) return false;
+    } else {
+      // Bypass gives nominal gyro 9000 Hz and accel 4500 Hz. There is no
+      // divider setting which makes BOTH produce independent 9000 Hz samples.
+      // SparkFun already defaults to bypass; make the test's intent explicit.
+      initializationStep_ = "bypass accelerometer digital filter";
+      if (device_.enableDLPF(ICM_20948_Internal_Acc, false)
+          != ICM_20948_Stat_Ok) return false;
+      initializationStep_ = "bypass gyroscope digital filter";
+      if (device_.enableDLPF(ICM_20948_Internal_Gyr, false)
+          != ICM_20948_Stat_Ok) return false;
+    }
   }
   started_ = true;
   ImuSample firstSample;
@@ -81,10 +101,13 @@ bool Imu::readFresh(ImuSample& measurement) {
     measurement.accelG[axis] = accelG[axis] - config::ACCEL_BIAS_G[axis];
     measurement.gyroDps[axis] = gyroDps[axis] - config::GYRO_BIAS_DPS[axis];
   }
-  // AK09916 ST1 bit 0 = data ready; ST2 bit 3 = magnetic overflow.
-  // Magnetometer validity is separate from accelerometer/gyro validity.
-  measurement.magValid = (device_.agmt.magStat1 & 0x01) != 0
-      && (device_.agmt.magStat2 & 0x08) == 0;
+    // DRDY (ST1 bit 0) is rarely seen through the ICM's I2C master copy, so it
+  // is not required. Reject magnetic overflow (ST2 HOFL) and an all-zero frame
+  // (magnetometer not running). Values may repeat between 100 Hz mag updates.
+  const bool magOverflow = (device_.agmt.magStat2 & 0x08) != 0;
+  const bool magAllZero = device_.agmt.mag.axes.x == 0
+      && device_.agmt.mag.axes.y == 0 && device_.agmt.mag.axes.z == 0;
+  measurement.magValid = !magOverflow && !magAllZero;
   if (measurement.magValid) {
     const float raw[3] = {device_.magX(), device_.magY(), device_.magZ()};
     for (unsigned axis = 0; axis < 3; ++axis) {
@@ -218,6 +241,9 @@ MagnetometerCalibration Imu::calibrateMagnetometer(uint32_t durationMs) {
 
 bool RangeSensor::begin(float maxHeightM, uint32_t timingBudgetUs) {
   maxHeightM_ = maxHeightM;
+  timingBudgetUs_ = timingBudgetUs;
+  beginCalled_ = true;
+  startedUs_ = micros();
   sensorBus().setSCL(config::RANGE_SCL);
   sensorBus().setSDA(config::RANGE_SDA);
   sensorBus().begin();
@@ -256,7 +282,6 @@ const RangeState& RangeSensor::update(const Attitude& attitude, uint32_t current
 
   ++state_.polls;
   const bool newMeasurementReady = device_.dataReady();
-  state_.dataReady = device_.last_status == 0 ? int8_t(newMeasurementReady) : -1;
   if (device_.last_status != 0) {
     ++state_.pollErrors;
     accepted_ = false;
@@ -314,6 +339,26 @@ const RangeState& RangeSensor::update(const Attitude& attitude, uint32_t current
   state_.valid = measurementAcceptable;
   return state_;
 }
+bool RangeSensor::restartIfSilent(uint32_t currentTimeUs) {
+  if (!beginCalled_) return false;
+  const uint32_t lastActivityUs = state_.results > 0 && uint32_t(state_.resultUs - startedUs_) < 0x80000000u
+      ? state_.resultUs : startedUs_;
+  if (uint32_t(currentTimeUs - lastActivityUs) < config::RANGE_RESTART_US) return false;
+  if (uint32_t(currentTimeUs - lastRestartUs_) < config::RANGE_RESTART_US) return false;
+  lastRestartUs_ = currentTimeUs;
+  device_.stopContinuous();
+  const uint32_t restarts = state_.restarts + 1;
+  const uint32_t results = state_.results, pollErrors = state_.pollErrors, polls = state_.polls;
+  accepted_ = false;
+  state_.valid = false;
+  begin(maxHeightM_, timingBudgetUs_);
+  state_.restarts = restarts;
+  state_.results = results;
+  state_.pollErrors = pollErrors;
+  state_.polls = polls;
+  return true;
+}
+
 bool Barometer::begin() {
   // The BMP280 shares the sensor bus with the VL53L1X. Starting the bus again is
   // harmless and lets this class also work on its own in test programs.
@@ -323,6 +368,9 @@ bool Barometer::begin() {
   sensorBus().setClock(config::RANGE_I2C_HZ);
 
   state_.started = device_.begin(config::BARO_I2C_ADDRESS);
+  // The Adafruit begin() restarts the I2C bus at 100 kHz. Set our speed again,
+  // otherwise every range/baro read takes ~4x longer and stalls the control loop.
+  sensorBus().setClock(config::RANGE_I2C_HZ);
   if (state_.started) {
     // Temperature sampling must stay ON: the chip needs it to correct pressure.
     device_.setSampling(Adafruit_BMP280::MODE_NORMAL,

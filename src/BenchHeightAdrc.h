@@ -6,7 +6,7 @@
 namespace itc {
 class BenchHeightAdrc {
  public:
-  static constexpr double period = config::RANGE_PERIOD_MS * 0.001;
+  static constexpr double period = config::HEIGHT_CONTROL_PERIOD_S;
   bool begin() {
     return td_.valid() && controller_.configure(makeADRC_D(config::HEIGHT_ADRC_WC,
         config::HEIGHT_ADRC_KESO, config::HEIGHT_ADRC_B0, period));
@@ -41,7 +41,15 @@ class BenchHeightAdrc {
     previousStamp_ = stamp;
     if (!tracking_ && request <= ground_ + config::HEIGHT_TAKEOFF_MARGIN_M) return true;
     tracking_ = true;
-    const TDOutput ref = td_.update(fmax(request, ground_));
+    const double goalM = fmax(request, ground_);
+    TDOutput ref;
+    if (goalM < targetM) {
+      // Limit the descent reference independently of the ascent TD tuning.
+      const double nextM = fmax(goalM, targetM - config::HEIGHT_DESCENT_RATE_MPS * period);
+      ref = {nextM, (nextM - targetM) / period, td_.reset(nextM)};
+    } else {
+      ref = td_.update(goalM);
+    }
     double requestedForceN;
     if (!ref.valid || !controller_.calculate(ref.ref, ref.dref, measured, requestedForceN)) return fail();
     targetM = ref.ref;

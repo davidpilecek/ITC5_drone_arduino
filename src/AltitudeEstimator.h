@@ -45,6 +45,14 @@ struct AltitudeFusionSettings {
   // q still ramps DOWN smoothly when the range sensor drops out.
   bool resetQualityOnRestart = false;
   bool instantRangeReturn = true;
+  // After a gap the FIRST reading is only used once the next reading confirms it
+  // (within confirmTolM, at most rangeHoldUs later). Out of range, the Short mode
+  // can report a single "valid" reading that is far too short (log NEW059: 0.09 m
+  // at a true 2 m); with the instant return that pulled the whole estimate down.
+  bool confirmAfterGap = true;
+  // If that first reading is further than this from the present estimate (barometer
+  // carried it), one more matching reading is required (3 instead of 2).
+  float restartFarM = 0.5f;
 };
 
 // The estimator's result. NAN means "no usable number".
@@ -123,10 +131,7 @@ class AltitudeEstimator {
     const float spread = historySpread();
     const bool steady = historyCount_ >= settings_.stableSamples
         && spread <= settings_.stableRangeM;
-    // An invalid range result can still trigger update after the barometer stops.
-    const bool baroFresh = baroInit_ && baro.valid
-        && uint32_t(nowUs - lastBaroSampleUs_) <= 3 * config::BARO_POLL_US;
-    const bool offsetTracking = accepted && steady && baroFresh
+    const bool offsetTracking = accepted && steady && baroInit_
         && range_ < settings_.offsetTrackMaxM;
     if (offsetTracking) {
       const float target = baroLp2_ - range_;
@@ -141,7 +146,7 @@ class AltitudeEstimator {
     } else if (accepted) {
       previousTrackUs_ = nowUs;
     }
-    const float baroCorr = offsetInit_ && baroFresh ? baroLp2_ - baroOffset_ : NAN;
+    const float baroCorr = offsetInit_ ? baroLp2_ - baroOffset_ : NAN;
     const float baroFast = offsetInit_ ? baroRaw_ - baroOffset_ : NAN;  // no low-pass
 
     // ---- 4. Range weight q: 1 while active, 0 after a dropout, ramped ----
@@ -213,6 +218,10 @@ class AltitudeEstimator {
   uint32_t lastRangeAcceptedUs_ = 0;
 
   bool pending_ = false;     // one far-away reading is held back
+  bool restartPending_ = false;      // first reading after a gap, waiting for confirmation
+  float restartPendingM_ = 0;
+  uint32_t restartPendingUs_ = 0;
+  unsigned restartPendingCount_ = 0;
   float pendingM_ = 0;
 
   float history_[MAX_HISTORY] = {};
@@ -260,7 +269,21 @@ class AltitudeEstimator {
         && uint32_t(sampleUs - lastRangeAcceptedUs_) <= settings_.rangeHoldUs;
 
     if (!inHold) {
-      // (Re)start after a gap: take the reading as it is, fade it in via q.
+      // (Re)start after a gap: wait for a second, matching reading (see confirmAfterGap).
+      if (settings_.confirmAfterGap) {
+        const bool matches = restartPending_
+            && uint32_t(sampleUs - restartPendingUs_) <= settings_.rangeHoldUs
+            && fabsf(heightM - restartPendingM_) <= settings_.confirmTolM;
+        restartPendingCount_ = matches ? restartPendingCount_ + 1 : 1;
+        restartPending_ = true;
+        restartPendingM_ = heightM;
+        restartPendingUs_ = sampleUs;
+        const bool far = isfinite(state_.heightM)
+            && fabsf(heightM - state_.heightM) > settings_.restartFarM;
+        if (restartPendingCount_ < (far ? 3u : 2u)) return false;
+        restartPending_ = false;
+        restartPendingCount_ = 0;
+      }
       rangeInit_ = true;
       historyClear();
       if (settings_.resetQualityOnRestart) quality_ = 0.0f;
@@ -295,4 +318,4 @@ static_assert(config::ALT_JUMP_M > config::ALT_CONFIRM_TOL_M,
 static_assert(config::ALT_Q_RAMP_S > 0 && config::ALT_BARO_TAU_S > 0
               && config::ALT_OFFSET_TAU_S > 0, "Time constants must be positive.");
 
-} // namespace itc
+} // namespace itc

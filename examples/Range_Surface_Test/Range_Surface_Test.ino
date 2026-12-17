@@ -11,7 +11,7 @@ RangeSensor ranger;
 AttitudeEstimator estimator;
 Attitude attitude;
 SdFs card;
-constexpr uint32_t testBudgetUs = cfg::RANGE_BUDGET_US;
+constexpr uint32_t testBudgetUs = 33000; // Long mode; leave margin inside the 50 ms start interval.
 uint32_t readbackBudgetUs;
 constexpr uint32_t durationUs = 30000000;
 constexpr uint16_t distancesMm[] = {300, 500, 750};
@@ -85,7 +85,7 @@ void setup() {
   if (!ranger.begin(cfg::MAX_SLANT_M, testBudgetUs)) { Serial.println("Range initialization failed."); return; }
   if (!card.begin(SdioConfig(FIFO_SDIO))) { Serial.println("SD initialization failed."); return; }
   readbackBudgetUs = ranger.timingBudgetUs();
-  Serial.printf("Range budget requested %lu us, read back %lu us, start interval %lu ms, poll interval %lu us\n",
+  Serial.printf("Long mode: budget requested %lu us, read back %lu us, start interval %lu ms, poll interval %lu us\n",
                 (unsigned long)testBudgetUs, (unsigned long)readbackBudgetUs,
                 (unsigned long)cfg::RANGE_PERIOD_MS, (unsigned long)cfg::RANGE_POLL_US);
   ready = true;

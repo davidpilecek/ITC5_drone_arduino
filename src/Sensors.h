@@ -41,8 +41,10 @@ class Imu {
   Imu();
   // Fast mode is for standalone measurement tests: configurable SPI, DLPF bypass.
   // Default false preserves the flight application's existing configuration.
+  // useBenchGyroRange: gyro range +-1000 dps instead of +-250 dps (David's ADRC tests).
+  // enableDlpf: IMU internal low-pass filters on (only with fastMeasurements).
   bool begin(bool fastMeasurements = false, uint32_t measurementSpiHz = 7000000,
-             bool useBenchGyroRange = false);
+             bool useBenchGyroRange = false, bool enableDlpf = false);
   const char* initializationStep() const { return initializationStep_; }
   const char* statusString() { return device_.statusString(); }
   ImuSample read();
@@ -76,6 +78,10 @@ class RangeSensor {
   float ambientMCPS() const { return device_.ranging_data.ambient_count_rate_MCPS; }
   uint32_t timingBudgetUs() { return device_.getMeasurementTimingBudget(); }
   const RangeState& update(const Attitude& attitude, uint32_t currentTimeUs);
+  // Restart the sensor if it delivered no result for RANGE_RESTART_US (it can stop
+  // without any I2C error). Blocks for a few ms: call only where that is harmless,
+  // e.g. while disarmed. Returns true if a restart was attempted.
+  bool restartIfSilent(uint32_t currentTimeUs);
 
   const RangeState& state() const {
     return state_;
@@ -83,6 +89,9 @@ class RangeSensor {
 
  private:
   float maxHeightM_ = config::MAX_HEIGHT_M;
+  uint32_t timingBudgetUs_ = config::RANGE_BUDGET_US;
+  uint32_t startedUs_ = 0, lastRestartUs_ = 0;
+  bool beginCalled_ = false;
   VL53L1X device_;
   RangeState state_;
   bool accepted_ = false;
